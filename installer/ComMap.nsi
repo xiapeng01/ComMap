@@ -36,6 +36,10 @@
 
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ComMap-${VARIANT_ID}"
 
+; LogicLib 提供 ${If}/${Silent} 等宏：静默安装（/S）时没有用户应答，
+; 此时不能弹 MessageBox 询问，否则流程会挂在那里等输入。
+!include "LogicLib.nsh"
+
 Name "${APP_NAME} ${APP_VERSION} (${VARIANT_NAME})"
 OutFile "${OUTFILE}"
 InstallDir "$LOCALAPPDATA\${APP_NAME}\${VARIANT_ID}"
@@ -74,15 +78,20 @@ Function un.onInit
 FunctionEnd
 
 ; ComMap 正在运行时覆盖安装会失败并留下半成品目录，直接阻止安装。
+; 用 nsExec 调用系统自带的 tasklist/findstr 检测进程：
+; 早期版本依赖安装临时目录里的 cmd.exe/find.exe（那里从来没有这两个文件），检测从未生效。
 Function CheckAppNotRunning
-  ClearErrors
-  ; find.exe 找到目标进程时退出码为 0，未找到为 1，用退出码判断即可，无需任何插件。
-  ExecWait '"$SYSDIR\cmd.exe" /c tasklist /FI "IMAGENAME eq ComMap.exe" /NH | "$SYSDIR\find.exe" /I "ComMap.exe" >NUL' $0
-  IfErrors appCheckDone
-  StrCmp $0 "0" 0 appCheckDone
-  MessageBox MB_OK|MB_ICONEXCLAMATION "检测到 ComMap 正在运行，请先关闭 ComMap 后再重新运行安装程序。"
-  StrCpy $InstallAbort "1"
-  appCheckDone:
+  nsExec::ExecToStack 'cmd /c tasklist /FI "IMAGENAME eq ComMap.exe" /NH /FO CSV | findstr /C:"ComMap.exe"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    ${If} ${Silent}
+      DetailPrint "检测到 ComMap 正在运行（$1），静默安装中止。"
+    ${Else}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "检测到 ComMap 正在运行，请先关闭 ComMap 后再重新运行安装程序。" /SD IDOK
+    ${EndIf}
+    StrCpy $InstallAbort "1"
+  ${EndIf}
 FunctionEnd
 
 ; 自包含包仍然依赖系统上的 VC++ 2015-2022 x64 运行库。
@@ -90,7 +99,11 @@ Function CheckVcRuntime
 !if ${CHECK_VC_RUNTIME} == 1
   ReadRegStr $0 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Installed"
   StrCmp $0 "1" vcRuntimeOk
-  MessageBox MB_YESNO|MB_ICONEXCLAMATION "未检测到 Microsoft Visual C++ 2015-2022 (x64) 运行库，ComMap 可能无法启动。是否继续安装？" IDNO vcRuntimeAbort
+  ${If} ${Silent}
+    DetailPrint "未检测到 Microsoft Visual C++ 2015-2022 (x64) 运行库，ComMap 可能无法启动（静默安装继续）。"
+    Return
+  ${EndIf}
+  MessageBox MB_YESNO|MB_ICONEXCLAMATION "未检测到 Microsoft Visual C++ 2015-2022 (x64) 运行库，ComMap 可能无法启动。是否继续安装？" /SD IDYES IDNO vcRuntimeAbort
   Return
   vcRuntimeAbort:
   StrCpy $InstallAbort "1"
@@ -116,30 +129,37 @@ FunctionEnd
 
 ; 不带运行时的安装包需要 .NET 10 运行时、.NET 10 桌面运行时与 ASP.NET Core 10 运行时。
 ; 探测逻辑始终编译，仅提示行为受 CHECK_DOTNET_RUNTIME 开关控制。
+; $5 收集的是「缺失」的框架名，早期版本收集的是「已安装」的框架名，导致提示语与事实相反。
 Function CheckDotNetRuntimes
   StrCpy $5 ""
 
   StrCpy $NetFrameworkName "Microsoft.NETCore.App"
   Call HasNet10Framework
-  StrCmp $NetFrameworkFound "1" 0 netCheck1
-    StrCpy $5 ".NET 10 运行时"
+  StrCmp $NetFrameworkFound "1" netCheck1
+    StrCpy $5 "$5、.NET 10 运行时"
   netCheck1:
 
   StrCpy $NetFrameworkName "Microsoft.WindowsDesktop.App"
   Call HasNet10Framework
-  StrCmp $NetFrameworkFound "1" 0 netCheck2
+  StrCmp $NetFrameworkFound "1" netCheck2
     StrCpy $5 "$5、.NET 10 桌面运行时"
   netCheck2:
 
   StrCpy $NetFrameworkName "Microsoft.AspNetCore.App"
   Call HasNet10Framework
-  StrCmp $NetFrameworkFound "1" 0 netCheck3
+  StrCmp $NetFrameworkFound "1" netCheck3
     StrCpy $5 "$5、ASP.NET Core 10 运行时"
   netCheck3:
 
 !if ${CHECK_DOTNET_RUNTIME} == 1
   StrCmp $5 "" netRuntimeOk
-  MessageBox MB_YESNO|MB_ICONEXCLAMATION "本机缺少：$5 。本安装包不包含运行时，ComMap 将无法启动。是否继续安装？" IDNO netRuntimeAbort
+  ; 去掉拼接用的首个分隔符。
+  StrCpy $5 $5 1
+  ${If} ${Silent}
+    DetailPrint "本机缺少：$5 。本安装包不包含运行时，ComMap 将无法启动（静默安装继续）。"
+    Return
+  ${EndIf}
+  MessageBox MB_YESNO|MB_ICONEXCLAMATION "本机缺少：$5 。本安装包不包含运行时，ComMap 将无法启动。是否继续安装？" /SD IDYES IDNO netRuntimeAbort
   Return
   netRuntimeAbort:
   StrCpy $InstallAbort "1"

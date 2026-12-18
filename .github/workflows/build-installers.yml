@@ -162,13 +162,23 @@ jobs:
           $proc = Start-Process -FilePath $exe -PassThru
           Start-Sleep -Seconds 6
           if ($proc.HasExited) {
-            Write-Host "Smoke test failed: ComMap exited early with code $($proc.ExitCode)."
+            # 该步骤允许失败，但失败原因要留痕：这个步骤失败往往意味着运行时就绪情况与预期不同。
+            Write-Host "::warning title=已发布程序冒烟测试失败::ComMap 提前退出，退出码 $($proc.ExitCode)"
+            if ($env:GITHUB_STEP_SUMMARY) {
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "已发布程序冒烟测试失败：ComMap 提前退出，退出码 $($proc.ExitCode)"
+            }
             exit 1
           }
           Write-Host 'Smoke test passed: ComMap is still running.'
-          Stop-Process -Id $proc.Id -Force
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
           # 等进程真正退出，否则下面的安装冒烟测试会被安装器的「ComMap 正在运行」检查拦下。
           Wait-Process -Id $proc.Id -Timeout 60 -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
+          $alive = Get-Process -Name 'ComMap' -ErrorAction SilentlyContinue
+          if ($alive) {
+            Write-Host "::warning title=ComMap 进程未退出::残留 PID：$($alive.Id -join ',')"
+            $alive | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Build NSIS installers
         shell: pwsh
@@ -224,11 +234,16 @@ jobs:
                 '```'
             )
             if ($exitCode -ne 0) {
-              $message = ($text -replace "`r`n", '%0A')
-              Write-Host "::error title=NSIS 打包失败 ($VariantId)::$message"
-              throw "makensis 打包失败：$VariantId（退出码 $exitCode）"
+              # NSIS 对「警告」也可能返回非 0；真正失败时不会产出安装包，以产物是否存在为准。
+              if (Test-Path $OutFile) {
+                Write-Host "::warning title=NSIS 打包返回非零退出码 ($VariantId，$exitCode)，但安装包已生成::"
+              } else {
+                $message = ($text -replace "`r`n", '%0A')
+                Write-Host "::error title=NSIS 打包失败 ($VariantId)::$message"
+                throw "makensis 打包失败：$VariantId（退出码 $exitCode）"
+              }
             }
-            if (-not (Test-Path $OutFile)) { throw "makensis 返回 0 但没有生成安装包：$OutFile" }
+            if (-not (Test-Path $OutFile)) { throw "makensis 未生成安装包：$OutFile" }
             Write-Host "已生成 $OutFile"
           }
 
@@ -243,38 +258,9 @@ jobs:
       - name: Smoke test installers (silent install and uninstall)
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $variants = @(
-            @{ Id = 'FrameworkDependent'; File = 'framework-dependent' },
-            @{ Id = 'SelfContained'; File = 'self-contained' }
-          )
-          foreach ($variant in $variants) {
-            $id = $variant.Id
-            $setup = (Resolve-Path "artifacts/installers/ComMap-$env:VERSION-$($variant.File)-setup.exe").Path
-            $installDir = Join-Path $env:LOCALAPPDATA "ComMap\$id"
-            $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ComMap-$id"
-
-            if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
-
-            Write-Host "Installing $id ..."
-            $proc = Start-Process -FilePath $setup -ArgumentList '/S' -PassThru
-            $proc.WaitForExit(180000) | Out-Null
-            if ($proc.ExitCode -ne 0) { throw "$id 静默安装失败，退出码 $($proc.ExitCode)" }
-            if (-not (Test-Path (Join-Path $installDir 'ComMap.exe'))) { throw "$id 安装后未找到 ComMap.exe" }
-            if (-not (Test-Path $uninstallKey)) { throw "$id 安装后未写入卸载注册表项" }
-            $displayVersion = (Get-ItemProperty -Path $uninstallKey -Name DisplayVersion).DisplayVersion
-            Write-Host "$id 安装完成，DisplayVersion=$displayVersion"
-
-            Write-Host "Uninstalling $id ..."
-            $un = Start-Process -FilePath (Join-Path $installDir 'Uninstall.exe') -ArgumentList '/S' -PassThru
-            $un.WaitForExit(180000) | Out-Null
-            if ($un.ExitCode -ne 0) { throw "$id 静默卸载失败，退出码 $($un.ExitCode)" }
-            # NSIS 卸载器会把自己复制到临时目录再执行，原进程先退出，需要等待临时副本收尾。
-            Start-Sleep -Seconds 8
-            if (Test-Path (Join-Path $installDir 'ComMap.exe')) { throw "$id 卸载后仍存在 ComMap.exe" }
-            if (Test-Path $uninstallKey) { throw "$id 卸载后仍存在卸载注册表项" }
-            Write-Host "$id 卸载校验通过"
-          }
+          # 冒烟逻辑放在 installer/smoke-test.ps1：CI 与本地跑的是同一份代码。
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -ErrorAction SilentlyContinue
+          & "${{ github.workspace }}\installer\smoke-test.ps1" -Version $env:VERSION -InstallerDir artifacts/installers
 
       - name: Upload installers
         uses: actions/upload-artifact@v4
