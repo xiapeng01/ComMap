@@ -61,20 +61,43 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
-            $candidates = @(
-              "$env:ProgramFiles\NSIS\makensis.exe",
-              "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
-            ) | Where-Object { Test-Path $_ }
-            if ($candidates) {
-              $env:Path = "$(Split-Path $candidates[0]);$env:Path"
+          # runner 镜像自带的是 NSIS 3.10，统一升级到 choco 上的最新版，避免版本漂移。
+          # 升级失败不阻断流程，退回镜像自带版本继续。
+          choco upgrade nsis -y --no-progress --limit-output 2>&1 | Write-Host
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host '::warning title=NSIS 升级失败，继续使用镜像自带版本::'
+          }
+          $candidates = @(
+            "$env:ProgramFiles\NSIS\makensis.exe",
+            "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          ) | Where-Object { Test-Path $_ }
+          if (-not $candidates) { throw '未找到 makensis.exe' }
+          # 升级后新旧目录可能并存，取版本号最高的那个，避免选到旧版本。
+          $makensis = $candidates[0]
+          $bestVersion = [version]'0.0'
+          $versionText = ''
+          foreach ($candidate in $candidates) {
+            $text = (& $candidate /VERSION 2>&1 | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { continue }
+            $parsed = [version]'0.0'
+            if ($text -match '(\d+\.\d+)') { $parsed = [version]$Matches[1] }
+            if ($parsed -gt $bestVersion) {
+              $bestVersion = $parsed
+              $makensis = $candidate
+              $versionText = $text
             }
           }
-          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
-            choco install nsis -y --no-progress --limit-output
-            $env:Path = "$env:ProgramFiles\NSIS;${env:ProgramFiles(x86)}\NSIS;$env:Path"
-          }
-          makensis /VERSION
+          # $env:Path 只在当前步骤有效，必须写入 GITHUB_PATH 才能让后续步骤也用得上。
+          (Split-Path $makensis) | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          # 直接给出可执行文件绝对路径，后续步骤不再依赖 PATH 查找。
+          "MAKENSIS=$makensis" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "使用 makensis：$makensis（$versionText）"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @(
+            '#### NSIS 环境'
+            ''
+            "- makensis: $makensis"
+            "- 版本: $versionText"
+          )
 
       - name: Resolve build version
         id: version
@@ -151,36 +174,71 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $frameworkPayload = (Resolve-Path artifacts/publish/framework-dependent).Path
-          $selfContainedPayload = (Resolve-Path artifacts/publish/self-contained).Path
+          # 原生命令的 stderr 不作为终止错误，错误码统一用 $LASTEXITCODE 判断。
+          $PSNativeCommandUseErrorActionPreference = $false
+          $makensis = $env:MAKENSIS
+          if (-not $makensis -or -not (Test-Path $makensis)) {
+            $candidates = @(
+              "$env:ProgramFiles\NSIS\makensis.exe",
+              "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+            ) | Where-Object { Test-Path $_ }
+            if (-not $candidates) { throw '未找到 makensis.exe，请检查 Ensure NSIS is available 步骤' }
+            $makensis = $candidates[0]
+          }
+
+          $frameworkPayload = (Resolve-Path 'artifacts/publish/framework-dependent').Path
+          $selfContainedPayload = (Resolve-Path 'artifacts/publish/self-contained').Path
           $installerDir = Join-Path $pwd 'artifacts/installers'
           New-Item -ItemType Directory -Force -Path $installerDir | Out-Null
 
           $frameworkOut = Join-Path $installerDir "ComMap-$env:VERSION-framework-dependent-setup.exe"
-          $selfContainedOut = Join-Path $installerDir "ComMap-$env:VERSION-self-contained-setup.exe"
+          $self_containedOut = Join-Path $installerDir "ComMap-$env:VERSION-self-contained-setup.exe"
 
-          & makensis `
-            /INPUTCHARSET UTF8 `
-            "/DAPP_VERSION=$env:VERSION" `
-            "/DVARIANT_ID=FrameworkDependent" `
-            '/DVARIANT_NAME=without runtime' `
-            "/DPAYLOAD_DIR=$frameworkPayload" `
-            "/DOUTFILE=$frameworkOut" `
-            "/DCHECK_DOTNET_RUNTIME=1" `
-            "/DCHECK_VC_RUNTIME=1" `
-            installer/ComMap.nsi
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          function Invoke-MakeNsis {
+            param(
+                [string]$VariantId,
+                [string]$VariantName,
+                [string]$PayloadDir,
+                [string]$OutFile,
+                [string[]]$ExtraDefines
+            )
+            if (-not (Test-Path $PayloadDir)) { throw "payload 目录不存在：$PayloadDir" }
+            $fileCount = (Get-ChildItem -Path $PayloadDir -Recurse -File | Measure-Object).Count
+            Write-Host "payload：$PayloadDir（$fileCount 个文件）"
 
-          & makensis `
-            /INPUTCHARSET UTF8 `
-            "/DAPP_VERSION=$env:VERSION" `
-            "/DVARIANT_ID=SelfContained" `
-            '/DVARIANT_NAME=with runtime' `
-            "/DPAYLOAD_DIR=$selfContainedPayload" `
-            "/DOUTFILE=$selfContainedOut" `
-            "/DCHECK_VC_RUNTIME=1" `
-            installer/ComMap.nsi
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $arguments = @('/INPUTCHARSET', 'UTF8', "/DAPP_VERSION=$env:VERSION", "/DVARIANT_ID=$VariantId", "/DVARIANT_NAME=$VariantName", "/DPAYLOAD_DIR=$PayloadDir", "/DOUTFILE=$OutFile")
+            if ($ExtraDefines) { $arguments += $ExtraDefines }
+            $arguments += 'installer/ComMap.nsi'
+
+            Write-Host "makensis $VariantId：$makensis $($arguments -join ' ')"
+            $output = & $makensis @arguments 2>&1
+            $exitCode = $LASTEXITCODE
+            $text = ($output | Out-String)
+            Write-Host $text
+            # Actions 日志需要登录才能查看，把关键输出写进运行摘要，未登录也能看到失败原因。
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @(
+                "#### makensis ($VariantId)"
+                ''
+                '```text'
+                $text.TrimEnd()
+                '```'
+            )
+            if ($exitCode -ne 0) {
+              $message = ($text -replace "`r`n", '%0A')
+              Write-Host "::error title=NSIS 打包失败 ($VariantId)::$message"
+              throw "makensis 打包失败：$VariantId（退出码 $exitCode）"
+            }
+            if (-not (Test-Path $OutFile)) { throw "makensis 返回 0 但没有生成安装包：$OutFile" }
+            Write-Host "已生成 $OutFile"
+          }
+
+          Invoke-MakeNsis -VariantId 'FrameworkDependent' -VariantName 'without runtime' `
+              -PayloadDir $frameworkPayload -OutFile $frameworkOut `
+              -ExtraDefines @('/DCHECK_DOTNET_RUNTIME=1', '/DCHECK_VC_RUNTIME=1')
+
+          Invoke-MakeNsis -VariantId 'SelfContained' -VariantName 'with runtime' `
+              -PayloadDir $selfContainedPayload -OutFile $self_containedOut `
+              -ExtraDefines @('/DCHECK_VC_RUNTIME=1')
 
       - name: Smoke test installers (silent install and uninstall)
         shell: pwsh
