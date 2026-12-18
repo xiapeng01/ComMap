@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/ComMap/ComMap.csproj" />
+  <Project Path="tests/ComMap.Tests/ComMap.Tests.csproj" />
+</Solution>

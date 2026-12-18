@@ -1,0 +1,242 @@
+name: Build installers
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - '**'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '手动指定版本号，如 0.1.9848.23236；留空则按 UTC 天数+秒数自动生成'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+# 同一分支连续推送时取消旧任务，避免重复打包 170MB 自包含产物。
+concurrency:
+  group: commap-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Run unit tests
+        run: >
+          dotnet test tests/ComMap.Tests/ComMap.Tests.csproj
+          -c Release -v minimal
+          --logger "trx;LogFileName=unit-tests.trx"
+          --results-directory artifacts/test-results
+
+      - name: Upload test results on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-results
+          path: artifacts/test-results/*.trx
+          if-no-files-found: ignore
+
+      - name: Ensure NSIS is available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            $candidates = @(
+              "$env:ProgramFiles\NSIS\makensis.exe",
+              "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+            ) | Where-Object { Test-Path $_ }
+            if ($candidates) {
+              $env:Path = "$(Split-Path $candidates[0]);$env:Path"
+            }
+          }
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress --limit-output
+            $env:Path = "$env:ProgramFiles\NSIS;${env:ProgramFiles(x86)}\NSIS;$env:Path"
+          }
+          makensis /VERSION
+
+      - name: Resolve build version
+        id: version
+        shell: pwsh
+        env:
+          MANUAL_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manual = ''
+          if ($env:MANUAL_VERSION) { $manual = $env:MANUAL_VERSION.Trim() }
+          if ($manual) {
+            if ($manual -notmatch '^\d+(\.\d+){1,3}$') {
+              throw "手动指定的版本号格式非法：$manual（应为 2~4 段数字，如 0.1.9848.23236）"
+            }
+            $version = $manual
+            # AssemblyVersion 单段上限 65534，手动指定时第四段固定为 0。
+            $parts = $version.Split('.')
+            $assemblyVersion = "$($parts[0]).$($parts[1]).$($parts[2]).0"
+          } else {
+            $version = (& dotnet msbuild src/ComMap/ComMap.csproj -getProperty:FileVersion).Trim()
+            $assemblyVersion = (& dotnet msbuild src/ComMap/ComMap.csproj -getProperty:AssemblyVersion).Trim()
+          }
+          if (-not $version -or -not $assemblyVersion) { throw 'Failed to resolve build version.' }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ASSEMBLY_VERSION=$assemblyVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Build version: $version (assembly $assemblyVersion)"
+
+      - name: Publish without runtime (framework-dependent)
+        shell: pwsh
+        run: |
+          dotnet publish src/ComMap/ComMap.csproj `
+            -c Release -r win-x64 `
+            -p:SelfContained=false `
+            -p:Version=$env:VERSION `
+            -p:FileVersion=$env:VERSION `
+            -p:AssemblyVersion=$env:ASSEMBLY_VERSION `
+            -p:InformationalVersion=$env:VERSION `
+            -p:PackageVersion=$env:VERSION `
+            -o artifacts/publish/framework-dependent
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish with runtime (self-contained)
+        shell: pwsh
+        run: |
+          dotnet publish src/ComMap/ComMap.csproj `
+            -c Release -r win-x64 `
+            -p:SelfContained=true `
+            -p:Version=$env:VERSION `
+            -p:FileVersion=$env:VERSION `
+            -p:AssemblyVersion=$env:ASSEMBLY_VERSION `
+            -p:InformationalVersion=$env:VERSION `
+            -p:PackageVersion=$env:VERSION `
+            -o artifacts/publish/self-contained
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test published app
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path 'artifacts/publish/self-contained/ComMap.exe').Path
+          $proc = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 6
+          if ($proc.HasExited) {
+            Write-Host "Smoke test failed: ComMap exited early with code $($proc.ExitCode)."
+            exit 1
+          }
+          Write-Host 'Smoke test passed: ComMap is still running.'
+          Stop-Process -Id $proc.Id -Force
+          # 等进程真正退出，否则下面的安装冒烟测试会被安装器的「ComMap 正在运行」检查拦下。
+          Wait-Process -Id $proc.Id -Timeout 60 -ErrorAction SilentlyContinue
+
+      - name: Build NSIS installers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $frameworkPayload = (Resolve-Path artifacts/publish/framework-dependent).Path
+          $selfContainedPayload = (Resolve-Path artifacts/publish/self-contained).Path
+          $installerDir = Join-Path $pwd 'artifacts/installers'
+          New-Item -ItemType Directory -Force -Path $installerDir | Out-Null
+
+          $frameworkOut = Join-Path $installerDir "ComMap-$env:VERSION-framework-dependent-setup.exe"
+          $selfContainedOut = Join-Path $installerDir "ComMap-$env:VERSION-self-contained-setup.exe"
+
+          & makensis `
+            /INPUTCHARSET UTF8 `
+            "/DAPP_VERSION=$env:VERSION" `
+            "/DVARIANT_ID=FrameworkDependent" `
+            '/DVARIANT_NAME=without runtime' `
+            "/DPAYLOAD_DIR=$frameworkPayload" `
+            "/DOUTFILE=$frameworkOut" `
+            "/DCHECK_DOTNET_RUNTIME=1" `
+            "/DCHECK_VC_RUNTIME=1" `
+            installer/ComMap.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & makensis `
+            /INPUTCHARSET UTF8 `
+            "/DAPP_VERSION=$env:VERSION" `
+            "/DVARIANT_ID=SelfContained" `
+            '/DVARIANT_NAME=with runtime' `
+            "/DPAYLOAD_DIR=$selfContainedPayload" `
+            "/DOUTFILE=$selfContainedOut" `
+            "/DCHECK_VC_RUNTIME=1" `
+            installer/ComMap.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test installers (silent install and uninstall)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $variants = @(
+            @{ Id = 'FrameworkDependent'; File = 'framework-dependent' },
+            @{ Id = 'SelfContained'; File = 'self-contained' }
+          )
+          foreach ($variant in $variants) {
+            $id = $variant.Id
+            $setup = (Resolve-Path "artifacts/installers/ComMap-$env:VERSION-$($variant.File)-setup.exe").Path
+            $installDir = Join-Path $env:LOCALAPPDATA "ComMap\$id"
+            $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ComMap-$id"
+
+            if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+
+            Write-Host "Installing $id ..."
+            $proc = Start-Process -FilePath $setup -ArgumentList '/S' -PassThru
+            $proc.WaitForExit(180000) | Out-Null
+            if ($proc.ExitCode -ne 0) { throw "$id 静默安装失败，退出码 $($proc.ExitCode)" }
+            if (-not (Test-Path (Join-Path $installDir 'ComMap.exe'))) { throw "$id 安装后未找到 ComMap.exe" }
+            if (-not (Test-Path $uninstallKey)) { throw "$id 安装后未写入卸载注册表项" }
+            $displayVersion = (Get-ItemProperty -Path $uninstallKey -Name DisplayVersion).DisplayVersion
+            Write-Host "$id 安装完成，DisplayVersion=$displayVersion"
+
+            Write-Host "Uninstalling $id ..."
+            $un = Start-Process -FilePath (Join-Path $installDir 'Uninstall.exe') -ArgumentList '/S' -PassThru
+            $un.WaitForExit(180000) | Out-Null
+            if ($un.ExitCode -ne 0) { throw "$id 静默卸载失败，退出码 $($un.ExitCode)" }
+            # NSIS 卸载器会把自己复制到临时目录再执行，原进程先退出，需要等待临时副本收尾。
+            Start-Sleep -Seconds 8
+            if (Test-Path (Join-Path $installDir 'ComMap.exe')) { throw "$id 卸载后仍存在 ComMap.exe" }
+            if (Test-Path $uninstallKey) { throw "$id 卸载后仍存在卸载注册表项" }
+            Write-Host "$id 卸载校验通过"
+          }
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: ComMap-${{ steps.version.outputs.version }}
+          path: |
+            artifacts/installers/*.exe
+            artifacts/version/*.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release create "${{ github.ref_name }}" `
+            "artifacts/installers/ComMap-$env:VERSION-framework-dependent-setup.exe" `
+            "artifacts/installers/ComMap-$env:VERSION-self-contained-setup.exe" `
+            --title "ComMap $env:VERSION" `
+            --generate-notes

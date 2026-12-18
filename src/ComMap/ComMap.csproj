@@ -1,0 +1,58 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>ComMap</RootNamespace>
+    <AssemblyName>ComMap</AssemblyName>
+    <!-- 每次构建自动生成版本：0.1.<UTC 天数>.<UTC 当天秒数>；天数以 2000-01-01 为基准。 -->
+    <VersionMajor>0</VersionMajor>
+    <VersionMinor>1</VersionMinor>
+    <VersionEpochUtc>2000-01-01</VersionEpochUtc>
+    <BuildDay>$([System.DateTime]::UtcNow.Date.Subtract($([System.DateTime]::Parse('$(VersionEpochUtc)'))).Days)</BuildDay>
+    <BuildSecond>$([System.Convert]::ToInt32($([System.Math]::Floor($([System.DateTime]::UtcNow.TimeOfDay.TotalSeconds)))))</BuildSecond>
+    <!-- AssemblyVersion 单段上限为 65534，因此第四段用秒数的一半；文件/安装包版本仍使用真实秒数。 -->
+    <BuildAssemblySecond>$([System.Convert]::ToInt32($([System.Math]::Floor($([MSBuild]::Divide($(BuildSecond), 2))))))</BuildAssemblySecond>
+    <Version>$(VersionMajor).$(VersionMinor).$(BuildDay).$(BuildSecond)</Version>
+    <FileVersion>$(Version)</FileVersion>
+    <AssemblyVersion>$(VersionMajor).$(VersionMinor).$(BuildDay).$(BuildAssemblySecond)</AssemblyVersion>
+    <InformationalVersion>$(Version)</InformationalVersion>
+    <PackageVersion>$(Version)</PackageVersion>
+    <Authors>xiapeng01</Authors>
+    <Company>Mica Apps</Company>
+    <Product>ComMap</Product>
+    <Copyright>Copyright (c) 2026 xiapeng01, Mica Apps</Copyright>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <Description>串口 / TCP / UDP 双向通信转发与监视工具</Description>
+    <ApplicationIcon>Resources/ComMapIcon.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.IO.Ports" Version="10.0.0" />
+    <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.4.1" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Resources/ComMapIcon256.png" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 测试工程需要用 internal 构造函数把配置写到临时目录，避免污染用户配置。 -->
+    <InternalsVisibleTo Include="ComMap.Tests" />
+  </ItemGroup>
+
+  <!-- 把本次构建的版本号写到 artifacts，供 CI 生成安装包时复用同一版本。 -->
+  <Target Name="WriteBuildVersionFile" BeforeTargets="BeforeBuild;Publish" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <VersionArtifactDir>$(MSBuildThisFileDirectory)../../artifacts/version</VersionArtifactDir>
+    </PropertyGroup>
+    <MakeDir Directories="$(VersionArtifactDir)" />
+    <WriteLinesToFile File="$(VersionArtifactDir)/version.txt" Lines="$(FileVersion)" Overwrite="true" />
+    <WriteLinesToFile File="$(VersionArtifactDir)/assembly-version.txt" Lines="$(AssemblyVersion)" Overwrite="true" />
+  </Target>
+
+</Project>
