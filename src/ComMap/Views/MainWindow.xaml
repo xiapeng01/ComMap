@@ -71,6 +71,8 @@
                             </Border>
                             <Button Style="{StaticResource IconButton}" Content="◐" FontSize="18"
                                     Command="{Binding ToggleThemeCommand}" ToolTip="切换深色 / 浅色主题" />
+                            <Button Style="{StaticResource IconButton}" Content="⟳" FontSize="17" Margin="4,0,0,0"
+                                    Command="{Binding CheckUpdateCommand}" ToolTip="检查新版本" />
                         </StackPanel>
 
                         <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
@@ -405,8 +407,17 @@
                             <TextBlock Text="{Binding RunningText}" Style="{StaticResource SubtleText}" VerticalAlignment="Center" />
                         </StackPanel>
                         <TextBlock Text="{Binding UptimeText}" Style="{StaticResource SubtleText}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        <TextBlock Text="{Binding FooterText}" Style="{StaticResource SubtleText}"
-                                   HorizontalAlignment="Right" VerticalAlignment="Center" />
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding UpdateStatusText}" Style="{StaticResource SubtleText}"
+                                       Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center"
+                                       Margin="0,0,12,0" TextWrapping="Wrap"
+                                       Visibility="{Binding HasUpdateStatus, Converter={StaticResource BoolVisibility}}" />
+                            <Button Style="{StaticResource GhostButton}" Height="26" Padding="10,0" FontSize="11"
+                                    Content="升级" Command="{Binding ShowUpdateCommand}"
+                                    Visibility="{Binding HasPendingUpdate, Converter={StaticResource BoolVisibility}}" />
+                            <TextBlock Text="{Binding FooterText}" Style="{StaticResource SubtleText}"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
                     </Grid>
                 </Border>
             </Grid>

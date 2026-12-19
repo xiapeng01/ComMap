@@ -3,6 +3,7 @@
 ;   /DAPP_VERSION=0.1.1234.5678
 ;   /DVARIANT_ID=FrameworkDependent|SelfContained
 ;   /DVARIANT_NAME="without runtime|with runtime"
+;   /DINSTALL_KIND=FD|SC
 ;   /DPAYLOAD_DIR=<publish output directory>
 ;   /DOUTFILE=<setup exe path>
 ;   /DCHECK_DOTNET_RUNTIME=1   (only for the package that does not ship the runtime)
@@ -20,6 +21,11 @@
 !endif
 !ifndef VARIANT_NAME
   !define VARIANT_NAME "without runtime"
+!endif
+; INSTALL_KIND 写进注册表，供客户端判断当前安装的是哪一种运行时：
+;   FD = 不含运行时（框架依赖）  SC = 自带运行时
+!ifndef INSTALL_KIND
+  !define INSTALL_KIND "FD"
 !endif
 !ifndef CHECK_DOTNET_RUNTIME
   !define CHECK_DOTNET_RUNTIME 0
@@ -182,6 +188,11 @@ Section "Install"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${APP_PUBLISHER}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  ; 客户端的自动升级靠这两个值判断「是否安装态」与「用哪种便携包」：
+  ;   InstallLocation = 安装目录，用于比对当前运行的 exe 是否就是这份安装
+  ;   InstallKind     = FD / SC，决定下载 Portable-FD.zip 还是 Portable-SC.zip
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallKind" "${INSTALL_KIND}"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
 

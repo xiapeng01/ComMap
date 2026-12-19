@@ -37,9 +37,41 @@ public partial class App : Application
 
     public static bool IsDarkTheme { get; private set; }
 
+    /// <summary>是否以「升级助手」模式启动：助手不弹主窗口，只完成覆盖与重启。</summary>
+    private bool _helperMode;
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        // 升级助手模式必须放在最前面：助手是 ComMap.exe 的一个副本，
+        // 若先创建主窗口或启动 MCP 服务，助手进程会闪出一个空窗口并抢占端口。
+        if (UpdateHelper.IsHelperMode(e.Args))
+        {
+            _helperMode = true;
+            if (!UpdateHelper.TryGetArgs(e.Args, out var staging, out var target,
+                    out var mainPid, out var noLaunch, out var elevated))
+            {
+                UpdateLogger.Error("升级助手：参数无效", nameof(App));
+                Shutdown(2);
+                return;
+            }
+
+            // 同步执行：助手本身没有界面，不需要消息泵；
+            // 同步执行可以保证「覆盖完成 → 拉起新版本 → 退出」严格按序发生。
+            Shutdown(UpdateHelper.Run(staging, target, mainPid, noLaunch, elevated));
+            return;
+        }
+
+        // 正常启动：主窗口由代码创建（不用 StartupUri），
+        // 这样助手模式的分流才能彻底避免主窗口被创建。
+        var window = new Views.MainWindow();
+        MainWindow = window;
+        window.Show();
+
+        // 界面就绪后再延迟检查新版本：避免和启动期的端口/MCP 初始化抢资源。
+        _ = MainViewModel?.StartAutoUpdateCheckAsync();
+
         if (Settings.McpEnabled) _ = McpServerHost.StartAsync(Settings.McpUrl);
     }
 
@@ -64,6 +96,14 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        // 助手进程没有主窗口、没有转发服务、也没有 MCP 服务，
+        // 在这里做保存与停止都是无意义的操作，直接跳过。
+        if (_helperMode)
+        {
+            base.OnExit(e);
+            return;
+        }
+
         try
         {
             // 退出前把端点参数落盘，保证下次启动能自动载入。

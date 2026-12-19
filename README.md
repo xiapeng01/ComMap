@@ -39,6 +39,26 @@ ComMap 是一款 Windows 桌面端的串口 / TCP / UDP **双向通信转发**�
 开启后，收到 RTU 帧而对端是 TCP 时自动加上 MBAP 封装，反之亦然，方便把 Modbus RTU 设备
 接入 Modbus TCP 网络，无需外部网关。
 
+### 自动升级
+
+ComMap 内置从 GitHub Releases 检测新版本、下载、校验并覆盖升级的完整闭环，无需用户手动下载安装。
+
+- **入口**：标题栏的 `⟳` 按钮手动检查；启动约 8 秒后也会自动检查一次（24 小时节流）。
+- **发现新版本**：状态栏显示新版本号并出现「升级」按钮，点击打开升级对话框，显示版本差异与更新说明。
+- **下载内容**：统一使用**便携 ZIP**（`Portable-FD.zip` / `Portable-SC.zip`），**绝不回退到安装包**——
+  安装包需要 NSIS 静默安装且会写注册表，升级过程无法保证幂等与可回滚。
+  对话框里可在「不含运行时 / 自带运行时」之间切换。
+- **完整性校验**：下载后按 Release 中的 `SHA256SUMS.txt` 校验 SHA-256，不符即中止升级。
+- **覆盖升级**：解压到暂存目录 → 启动**升级助手** → 助手按主进程 PID 精确等待本进程退出 →
+  覆盖程序目录（文件被占用时自动重试）→ 拉起新版本。
+- **权限处理**：ComMap 默认装在 `%LOCALAPPDATA%`（用户级安装），目录可写，**升级全程免 UAC**；
+  目录不可写时助手才以 `runas` 启动并弹一次 UAC。新版本经 `explorer.exe` 降权拉起，不会以管理员身份运行。
+  UAC 被拒绝时给出中文可操作提示，不会抛出原始 Win32 错误。
+- **日志**：升级过程写入 `%LOCALAPPDATA%\ComMap\Logs\update.log`（助手进程无界面，也靠这份日志留痕）。
+
+更新偏好（自动检查、自动提示、跳过版本）存放在 `%AppData%\ComMap\update-settings.json`，
+与主配置分开存放，配置损坏时不影响主程序启动。
+
 ### 内置 MCP Server
 
 ComMap 内置一个基于 **Streamable HTTP**（无状态）的 MCP 服务端，默认监听
@@ -91,12 +111,25 @@ CI 每次推送都会构建两个 NSIS 安装包，并作为 workflow artifact �
 安装器还会在安装前检查运行库与端口占用：缺少 VC++ 运行库或 .NET 10 桌面运行时时会给出提示，
 串口被 ComMap 占用时直接拒绝安装，避免留下半成品目录。
 
-推送 tag 会自动创建 GitHub Release 并挂上两个安装包：
+同时 CI 还会打出两个**便携 ZIP**（自动升级下载的就是它们）：
 
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
+| 资产 | 说明 |
+| --- | --- |
+| `Portable-FD.zip` | 不含运行时的便携包，解压即用 |
+| `Portable-SC.zip` | 自带运行时的便携包，解压即用 |
+
+### GitHub Release
+
+**每次推送到 `main` 都会自动创建 Release**，标签形如 `v<版本号>`（版本号由构建时的 UTC
+天数 + 当天秒数生成，单调递增）。同一秒内重复推送时标签会追加运行号后缀，例如
+`v0.1.9848.14499.2`——客户端解析标签时只取前四段，后缀不影响版本比较。
+
+每个 Release 挂载 5 个资产：两个安装包、两个便携 ZIP，以及记录全部资产校验和的
+`SHA256SUMS.txt`。客户端以该清单作为「资产是否真的发布过」的判据（比 HEAD 探测可靠，
+HEAD 只是一次探测请求，网络抖动就会误判为「不存在」）。
+
+> 手动打 tag 不再额外创建 Release：客户端按「最新发布」判定版本，
+> 任意标签名（如 `v1.0.0`）会让它拿到比当前版本更旧的包。
 
 ### 从源码构建
 
@@ -121,6 +154,7 @@ makensis /INPUTCHARSET UTF8 \
   /DAPP_VERSION=0.1.0.0 \
   /DVARIANT_ID=SelfContained \
   "/DVARIANT_NAME=with runtime" \
+  /DINSTALL_KIND=SC \
   /DPAYLOAD_DIR=publish/sc \
   /DOUTFILE=ComMap-SelfContained-setup.exe \
   /DCHECK_VC_RUNTIME=1 \
@@ -147,9 +181,9 @@ makensis /INPUTCHARSET UTF8 \
 ComMap.slnx
 ├─ src/ComMap/                 WPF 主程序（net10.0-windows）
 │  ├─ Models/                  端点配置、日志条目、协议与显示模型
-│  ├─ Services/                端点实现、转发服务、日志缓冲、Modbus 解析与转换、MCP 服务端与工具
+│  ├─ Services/                端点实现、转发服务、日志缓冲、Modbus 解析与转换、MCP 服务端与工具、自动升级服务
 │  ├─ ViewModels/              MVVM 视图模型与日志格式化
-│  ├─ Views/                   主窗口、监视窗口、端点面板、MCP 面板
+│  ├─ Views/                   主窗口、监视窗口、端点面板、MCP 面板、升级对话框
 │  ├─ Converters/              值转换器
 │  └─ Resources/               图标与明暗主题资源
 ├─ tests/ComMap.Tests/         单元测试（xUnit）
@@ -164,8 +198,13 @@ ComMap.slnx
 ## 持续集成
 
 `.github/workflows/build-installers.yml` 在每次推送时执行：单元测试 → 两个变体发布 →
-已发布程序冒烟 → NSIS 打包 → 安装包静默安装 / 卸载冒烟 → 上传构件；推送 tag 时额外创建 Release。
+已发布程序冒烟 → 打包便携 ZIP → NSIS 打包 → 校验和清单 → 安装包静默安装 / 卸载冒烟 →
+上传构件；推送到 `main` 时额外创建 GitHub Release 并挂载 5 个资产。
 冒烟脚本 `installer/smoke-test.ps1` 失败时会输出 `::error::` 注解与运行摘要，便于直接定位原因。
+
+CI 在构建安装包时会传入 `/DINSTALL_KIND=FD|SC`，安装器把它与安装目录写入注册表
+（`HKCU\...\Uninstall\ComMap-<变体>` 的 `InstallKind` / `InstallLocation`），
+客户端据此判断当前是安装态还是便携态，以及该下载哪个便携包。
 
 ---
 

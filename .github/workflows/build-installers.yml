@@ -180,6 +180,39 @@ jobs:
             $alive | Stop-Process -Force -ErrorAction SilentlyContinue
           }
 
+      - name: Create portable packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          # 便携 ZIP：解压即用，不写注册表、不需要管理员权限。
+          # 自动升级统一下载便携 ZIP（绝不回退到安装包），因此这两个文件是升级链路的必需产物。
+          if (-not ('System.IO.Compression.ZipFile' -as [type])) {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+          }
+
+          function New-PortableZip([string]$PublishDir, [string]$OutFile) {
+            $source = (Resolve-Path $PublishDir).Path
+            if (Test-Path $OutFile) { Remove-Item $OutFile -Force }
+            # 不用 Compress-Archive：它按系统代码页处理文件名，中文名会乱码。
+            # ZipFile 以 UTF-8 写入条目名，兼容性更好。
+            [IO.Compression.ZipFile]::CreateFromDirectory(
+              $source,
+              $OutFile,
+              [IO.Compression.CompressionLevel]::Optimal,
+              $false)   # 不包含顶层目录，解压后直接就是程序文件
+            $size = [math]::Round((Get-Item $OutFile).Length / 1MB, 1)
+            Write-Host "便携包 $(Split-Path $OutFile -Leaf)：$size MB"
+          }
+
+          $portableDir = Join-Path $pwd 'artifacts/portable'
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          $zipFd = Join-Path $portableDir 'Portable-FD.zip'
+          $zipSc = Join-Path $portableDir 'Portable-SC.zip'
+          New-PortableZip 'artifacts/publish/framework-dependent' $zipFd
+          New-PortableZip 'artifacts/publish/self-contained' $zipSc
+
       - name: Build NSIS installers
         shell: pwsh
         run: |
@@ -208,6 +241,7 @@ jobs:
             param(
                 [string]$VariantId,
                 [string]$VariantName,
+                [string]$InstallKind,
                 [string]$PayloadDir,
                 [string]$OutFile,
                 [string[]]$ExtraDefines
@@ -216,7 +250,9 @@ jobs:
             $fileCount = (Get-ChildItem -Path $PayloadDir -Recurse -File | Measure-Object).Count
             Write-Host "payload：$PayloadDir（$fileCount 个文件）"
 
-            $arguments = @('/INPUTCHARSET', 'UTF8', "/DAPP_VERSION=$env:VERSION", "/DVARIANT_ID=$VariantId", "/DVARIANT_NAME=$VariantName", "/DPAYLOAD_DIR=$PayloadDir", "/DOUTFILE=$OutFile")
+            # INSTALL_KIND 会写进注册表（InstallKind），客户端据此判断安装的是
+            # 不含运行时（FD）还是自带运行时（SC）的版本。
+            $arguments = @('/INPUTCHARSET', 'UTF8', "/DAPP_VERSION=$env:VERSION", "/DVARIANT_ID=$VariantId", "/DVARIANT_NAME=$VariantName", "/DINSTALL_KIND=$InstallKind", "/DPAYLOAD_DIR=$PayloadDir", "/DOUTFILE=$OutFile")
             if ($ExtraDefines) { $arguments += $ExtraDefines }
             $arguments += 'installer/ComMap.nsi'
 
@@ -247,13 +283,44 @@ jobs:
             Write-Host "已生成 $OutFile"
           }
 
-          Invoke-MakeNsis -VariantId 'FrameworkDependent' -VariantName 'without runtime' `
+          Invoke-MakeNsis -VariantId 'FrameworkDependent' -VariantName 'without runtime' -InstallKind 'FD' `
               -PayloadDir $frameworkPayload -OutFile $frameworkOut `
               -ExtraDefines @('/DCHECK_DOTNET_RUNTIME=1', '/DCHECK_VC_RUNTIME=1')
 
-          Invoke-MakeNsis -VariantId 'SelfContained' -VariantName 'with runtime' `
+          Invoke-MakeNsis -VariantId 'SelfContained' -VariantName 'with runtime' -InstallKind 'SC' `
               -PayloadDir $selfContainedPayload -OutFile $self_containedOut `
               -ExtraDefines @('/DCHECK_VC_RUNTIME=1')
+
+      - name: Generate checksum manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          # 校验和清单：客户端下载后逐字节比对，防止传输损坏或被中间人替换。
+          # 同时它也是「资产是否真的发布过」的判据（比 HEAD 探测可靠）。
+          $releaseDir = Join-Path $pwd 'artifacts/release-assets'
+          New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+          $sums = Join-Path $releaseDir 'SHA256SUMS.txt'
+
+          $installerDir = Join-Path $pwd 'artifacts/installers'
+          $portableDir = Join-Path $pwd 'artifacts/portable'
+          $assets = @(
+            (Join-Path $installerDir "ComMap-$env:VERSION-framework-dependent-setup.exe"),
+            (Join-Path $installerDir "ComMap-$env:VERSION-self-contained-setup.exe"),
+            (Join-Path $portableDir 'Portable-FD.zip'),
+            (Join-Path $portableDir 'Portable-SC.zip')
+          )
+
+          $lines = @()
+          foreach ($file in $assets) {
+            if (-not (Test-Path $file)) { throw "缺少待校验的资产：$file" }
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLower()
+            $lines += "$hash  $(Split-Path $file -Leaf)"
+          }
+          [IO.File]::WriteAllLines($sums, $lines, [Text.UTF8Encoding]::new($false))
+          Write-Host "校验和清单：$sums"
+          $lines | ForEach-Object { Write-Host "  $_" }
 
       - name: Smoke test installers (silent install and uninstall)
         shell: pwsh
@@ -268,19 +335,37 @@ jobs:
           name: ComMap-${{ steps.version.outputs.version }}
           path: |
             artifacts/installers/*.exe
+            artifacts/portable/*.zip
+            artifacts/release-assets/SHA256SUMS.txt
             artifacts/version/*.txt
           if-no-files-found: error
           retention-days: 30
 
       - name: Create GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
+        # 每次推送到 main 都发布一个 Release：客户端的自动升级靠 releases/latest
+        # 读取最新标签，因此发布必须与代码推送同步进行，而不是等人工打标签。
+        # 标签推送不再重复建 Release，避免同一个版本出现两个 Release、
+        # 以及任意标签名（如 v1.0.0）让客户端拿到比当前版本更旧的包。
+        if: github.ref_type == 'branch' && github.ref == 'refs/heads/main'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_PAGER: cat
         run: |
           $ErrorActionPreference = 'Stop'
-          gh release create "${{ github.ref_name }}" `
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tag = "v$env:VERSION"
+          # 同一秒内的再次推送会导致标签冲突，此时追加运行号保证唯一。
+          # 客户端解析标签时只取前四段，第五段不影响版本比较。
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { $tag = "$tag.$env:GITHUB_RUN_NUMBER" }
+          gh release create $tag `
             "artifacts/installers/ComMap-$env:VERSION-framework-dependent-setup.exe" `
             "artifacts/installers/ComMap-$env:VERSION-self-contained-setup.exe" `
-            --title "ComMap $env:VERSION" `
-            --generate-notes
+            "artifacts/portable/Portable-FD.zip" `
+            "artifacts/portable/Portable-SC.zip" `
+            "artifacts/release-assets/SHA256SUMS.txt" `
+            --title "ComMap v$env:VERSION" `
+            --generate-notes `
+            --target $env:GITHUB_SHA
+          Write-Host "已创建 Release：$tag"

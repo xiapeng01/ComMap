@@ -1,3 +1,4 @@
+using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
 using ComMap.Models;
@@ -27,6 +28,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private string _packetsText = "0 帧";
     private string _errorCountText = "0";
     private bool _isDarkTheme;
+    private readonly UpdateSettings _updateSettings;
+    private UpdateInfo? _pendingUpdate;
+    private bool _isCheckingUpdate;
+    private string _updateStatusText = string.Empty;
 
     public MainViewModel(ForwardingService forwarder, LogService log, IWindowService windows, SettingsService settings)
     {
@@ -34,6 +39,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _log = log;
         _windows = windows;
         _settings = settings;
+        _updateSettings = UpdateSettings.Load();
         EndpointA = new EndpointViewModel("A");
         EndpointB = new EndpointViewModel("B");
         // 与独立监视器窗口共用同一份监视状态，两个视图的显示设置与暂停开关保持同步。
@@ -64,6 +70,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         StartStopCommand = new AsyncRelayCommand(ToggleRunning);
         OpenMonitorCommand = new RelayCommand(() => _windows.ShowMonitor());
         ToggleThemeCommand = new RelayCommand(() => IsDarkTheme = !IsDarkTheme);
+        CheckUpdateCommand = new AsyncRelayCommand(() => CheckForUpdatesAsync(interactive: true));
+        ShowUpdateCommand = new RelayCommand(OpenPendingUpdateWindow);
 
         _timer = new DispatcherTimer(DispatcherPriority.Background)
         {
@@ -75,6 +83,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         RefreshStatus();
     }
 
+    /// <summary>
+    /// 启动后延迟检查一次新版本。
+    /// 由 App 在主窗口显示后调用，不放在构造函数里：单元测试会直接 new 本类，
+    /// 构造函数里发起网络请求会让测试变得不稳定。
+    /// </summary>
+    public async Task StartAutoUpdateCheckAsync()
+    {
+        await Task.Delay(TimeSpan.FromSeconds(8));
+        await CheckForUpdatesAsync(interactive: false);
+    }
     public EndpointViewModel EndpointA { get; }
     public EndpointViewModel EndpointB { get; }
     public MonitorViewModel Monitor { get; }
@@ -83,6 +101,28 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ICommand StartStopCommand { get; }
     public ICommand OpenMonitorCommand { get; }
     public ICommand ToggleThemeCommand { get; }
+
+    /// <summary>手动检查新版本。</summary>
+    public ICommand CheckUpdateCommand { get; }
+
+    /// <summary>打开已发现的更新提示窗口。</summary>
+    public ICommand ShowUpdateCommand { get; }
+
+    /// <summary>是否有已发现但尚未处理的新版本。</summary>
+    public bool HasPendingUpdate => _pendingUpdate is not null;
+
+    /// <summary>状态栏上的更新提示文本，为空表示不显示。</summary>
+    public string UpdateStatusText
+    {
+        get => _updateStatusText;
+        private set
+        {
+            if (SetProperty(ref _updateStatusText, value)) OnPropertyChanged(nameof(HasUpdateStatus));
+        }
+    }
+
+    /// <summary>更新提示文本是否非空。</summary>
+    public bool HasUpdateStatus => !string.IsNullOrEmpty(_updateStatusText);
 
     public bool IsRunning
     {
@@ -272,6 +312,118 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             // 写盘失败不影响主功能
         }
+    }
+
+    // ===== 自动升级 =====
+
+    /// <summary>
+    /// 检查是否有新版本。
+    /// interactive 为 true 表示用户手动触发：无论结果如何都在状态栏给出提示。
+    /// 自动检查（interactive=false）只在有更新或出错时提示，避免打扰。
+    /// </summary>
+    public async Task CheckForUpdatesAsync(bool interactive)
+    {
+        // 上一次检查还没结束就跳过：GitHub 未认证 API 配额有限，重复触发没有意义。
+        if (_isCheckingUpdate) return;
+        _isCheckingUpdate = true;
+        try
+        {
+            var (state, info) = await UpdateService.CheckAsync(
+                _updateSettings.PreferSelfContained, CancellationToken.None);
+
+            // 记录本次检查时间：自动检查按 24 小时间隔节流，避免每次启动都访问外网。
+            _updateSettings.LastCheckTime = DateTime.Now;
+            _updateSettings.Save();
+
+            switch (state)
+            {
+                case UpdateCheckState.UpdateAvailable when info is not null:
+                    // 用户明确跳过该版本时不再打扰。
+                    if (_updateSettings.SkippedVersion == info.Version.ToString())
+                    {
+                        UpdateStatusText = interactive ? "已是最新版本" : string.Empty;
+                        break;
+                    }
+                    _pendingUpdate = info;
+                    OnPropertyChanged(nameof(HasPendingUpdate));
+                    UpdateStatusText = $"发现新版本 v{info.Version}，点击升级";
+                    if (interactive || _updateSettings.AutoPrompt) ShowUpdateWindow(info);
+                    break;
+
+                case UpdateCheckState.UpToDate:
+                    _pendingUpdate = null;
+                    OnPropertyChanged(nameof(HasPendingUpdate));
+                    UpdateStatusText = interactive ? "已是最新版本" : string.Empty;
+                    break;
+
+                case UpdateCheckState.Offline:
+                    UpdateStatusText = interactive ? "无法连接 GitHub，暂时无法检查更新" : string.Empty;
+                    break;
+
+                default:
+                    UpdateStatusText = interactive ? "检查更新失败，请稍后再试" : string.Empty;
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            UpdateLogger.Exception("检查新版本失败", ex, nameof(CheckForUpdatesAsync));
+            UpdateStatusText = interactive ? "检查更新失败，请稍后再试" : string.Empty;
+        }
+        finally
+        {
+            _isCheckingUpdate = false;
+        }
+    }
+
+    /// <summary>打开更新提示窗口（需要在界面线程调用）。</summary>
+    private void ShowUpdateWindow(UpdateInfo info)
+    {
+        var dispatcher = App.UiDispatcher;
+        if (dispatcher is not null && !dispatcher.CheckAccess())
+        {
+            dispatcher.BeginInvoke(new Action(() => ShowUpdateWindow(info)));
+            return;
+        }
+
+        var window = new Views.UpdateWindow(info, PrepareForUpgradeAndExitAsync);
+        window.Owner = Application.Current?.MainWindow;
+        window.ShowDialog();
+    }
+
+    /// <summary>打开已发现的更新（状态栏提示被点击时调用）。</summary>
+    private void OpenPendingUpdateWindow()
+    {
+        var info = _pendingUpdate;
+        if (info is null) return;
+        ShowUpdateWindow(info);
+    }
+
+    /// <summary>
+    /// 升级前的收尾：停掉转发、保存设置、关闭主窗口。
+    /// 升级助手会等待本进程退出后再覆盖程序目录，因此这里必须真正让进程退出。
+    /// </summary>
+    public async Task PrepareForUpgradeAndExitAsync()
+    {
+        try
+        {
+            if (_forwarder.IsRunning)
+            {
+                await Task.Run(() => _forwarder.StopAsync());
+            }
+        }
+        catch (Exception ex)
+        {
+            // 停止失败也要继续退出：否则文件被占用，升级永远覆盖不了
+            _log.AddError($"升级前停止转发失败：{ex.Message}");
+        }
+
+        IsRunning = _forwarder.IsRunning;
+        SaveEndpointSettings();
+        _settings.Flush();
+
+        // 关闭主窗口即触发 App.OnExit（停止 MCP、写盘），随后进程退出。
+        Application.Current?.Shutdown();
     }
 
     // ===== 以下为 MCP 受控入口：写操作须在界面线程执行，且运行时禁止改变链路行为 =====
