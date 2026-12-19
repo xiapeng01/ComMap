@@ -90,9 +90,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     public async Task StartAutoUpdateCheckAsync()
     {
+        // 用户关闭了自动检查：完全不发起请求，手动点击仍可检查。
+        if (!_updateSettings.AutoCheck) return;
         await Task.Delay(TimeSpan.FromSeconds(8));
         await CheckForUpdatesAsync(interactive: false);
     }
+
     public EndpointViewModel EndpointA { get; }
     public EndpointViewModel EndpointB { get; }
     public MonitorViewModel Monitor { get; }
@@ -325,6 +328,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         // 上一次检查还没结束就跳过：GitHub 未认证 API 配额有限，重复触发没有意义。
         if (_isCheckingUpdate) return;
+
+        // 自动检查按 24 小时间隔节流，避免每次启动都访问外网；
+        // 用户手动点击时不受节流限制，随时可以查。
+        if (!interactive && DateTime.Now - _updateSettings.LastCheckTime < UpdateSettings.CheckInterval)
+        {
+            return;
+        }
+
         _isCheckingUpdate = true;
         try
         {
@@ -386,9 +397,19 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var window = new Views.UpdateWindow(info, PrepareForUpgradeAndExitAsync);
+        var window = new Views.UpdateWindow(info, PrepareForUpgradeAndExitAsync, SkipVersion);
         window.Owner = Application.Current?.MainWindow;
         window.ShowDialog();
+    }
+
+    /// <summary>记录用户跳过的版本：之后不再自动提示，但仍可手动检查。</summary>
+    private void SkipVersion(string version)
+    {
+        _updateSettings.SkippedVersion = version;
+        _updateSettings.Save();
+        _pendingUpdate = null;
+        OnPropertyChanged(nameof(HasPendingUpdate));
+        UpdateStatusText = string.Empty;
     }
 
     /// <summary>打开已发现的更新（状态栏提示被点击时调用）。</summary>

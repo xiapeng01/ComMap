@@ -20,15 +20,17 @@ namespace ComMap.Views;
 public partial class UpdateWindow : Window
 {
     private readonly Func<Task> _prepareForExit;
+    private readonly Action<string>? _skipVersion;
     private UpdateInfo _info;
     private CancellationTokenSource? _cts;
     private bool _busy;
 
-    public UpdateWindow(UpdateInfo info, Func<Task> prepareForExit)
+    public UpdateWindow(UpdateInfo info, Func<Task> prepareForExit, Action<string>? skipVersion = null)
     {
         InitializeComponent();
         _info = info;
         _prepareForExit = prepareForExit;
+        _skipVersion = skipVersion;
 
         txtCurrent.Text = UpdateService.CurrentVersion.ToString();
         txtNew.Text = info.Version.ToString();
@@ -149,6 +151,21 @@ public partial class UpdateWindow : Window
     private void Later_Click(object sender, RoutedEventArgs e)
     {
         if (_busy) return;
+        Close();
+    }
+
+    /// <summary>跳过此版本：记录后不再自动提示，仍可手动检查。</summary>
+    private void Skip_Click(object sender, RoutedEventArgs e)
+    {
+        if (_busy) return;
+        try
+        {
+            _skipVersion?.Invoke(_info.Version.ToString());
+        }
+        catch (Exception ex)
+        {
+            UpdateLogger.Exception("记录跳过版本失败", ex, nameof(UpdateWindow));
+        }
         Close();
     }
 
