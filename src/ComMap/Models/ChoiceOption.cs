@@ -12,3 +12,12 @@ public sealed class ChoiceOption
 
     public override string ToString() => Text;
 }
+
+/// <summary>
+/// 自动更新面板里的「下载哪种便携包」选项。
+/// Tag 为 -1 / 0 / 1，分别表示跟随当前安装 / 不含运行时 / 自带运行时。
+/// </summary>
+public sealed record PortableKindOption(int Tag, string Label)
+{
+    public override string ToString() => Label;
+}

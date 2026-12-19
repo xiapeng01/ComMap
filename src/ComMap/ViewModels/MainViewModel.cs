@@ -45,6 +45,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         // 与独立监视器窗口共用同一份监视状态，两个视图的显示设置与暂停开关保持同步。
         Monitor = new MonitorViewModel(log, windows, settings, windows.MonitorState);
         Mcp = new McpSettingsViewModel(settings);
+        Update = new UpdateSettingsViewModel(_updateSettings);
 
         // 参数改动后延迟落盘，避免逐字符输入时频繁写文件。
         _saveTimer = new DispatcherTimer(DispatcherPriority.Background)
@@ -100,6 +101,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public EndpointViewModel EndpointB { get; }
     public MonitorViewModel Monitor { get; }
     public McpSettingsViewModel Mcp { get; }
+
+    /// <summary>自动更新设置面板的数据源。</summary>
+    public UpdateSettingsViewModel Update { get; }
 
     public ICommand StartStopCommand { get; }
     public ICommand OpenMonitorCommand { get; }

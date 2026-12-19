@@ -198,6 +198,10 @@
                                 <TabItem Header="MCP 服务" Style="{StaticResource ModernTabItem}">
                                     <views:McpPanel DataContext="{Binding Mcp}" />
                                 </TabItem>
+
+                                <TabItem Header="自动更新" Style="{StaticResource ModernTabItem}">
+                                    <views:UpdatePanel DataContext="{Binding Update}" />
+                                </TabItem>
                             </TabControl>
 
                             <!-- 底部控制区 -->
