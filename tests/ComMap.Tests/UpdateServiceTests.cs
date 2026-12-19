@@ -337,6 +337,37 @@ public class UpdateServiceTests
         }
     }
 
+    /// <summary>
+    /// 标签必须从跳转路径的 /tag/ 段之后取，而不是取最后一段。
+    /// Uri.Segments 里每段都带尾部斜杠（"tag/" 而非 "tag"），
+    /// 比较时若不剥掉斜杠就会永远匹配不上，导致线上已有 Release 也检测不到更新。
+    /// </summary>
+    [Fact]
+    public void ReleaseTagSegment_MatchesSegmentWithTrailingSlash()
+    {
+        var location = new Uri("https://github.com/xiapeng01/ComMap/releases/tag/v0.1.9849.25541");
+        var segments = location.Segments;
+
+        var index = Array.FindIndex(segments, s =>
+            s.TrimEnd('/').Equals("tag", StringComparison.OrdinalIgnoreCase));
+
+        Assert.True(index >= 0, $"应在分段中找到 tag 段，实际分段：{string.Join(" | ", segments)}");
+        Assert.Equal("v0.1.9849.25541", segments[index + 1].TrimEnd('/'));
+    }
+
+    /// <summary>列表页跳转（仓库无 Release）不得被误判成标签。</summary>
+    [Fact]
+    public void ReleaseTagSegment_NotFoundOnReleasesListPage()
+    {
+        var location = new Uri("https://github.com/xiapeng01/ComMap/releases");
+        var segments = location.Segments;
+
+        var index = Array.FindIndex(segments, s =>
+            s.TrimEnd('/').Equals("tag", StringComparison.OrdinalIgnoreCase));
+
+        Assert.True(index < 0, "列表页不应含 tag 段");
+    }
+
     /// <summary>检查更新在仓库无 Release 时应报告「已是最新」，而不是「失败」。</summary>
     [Fact]
     public async Task CheckAsync_ReportsUpToDateWhenNoReleaseExists()

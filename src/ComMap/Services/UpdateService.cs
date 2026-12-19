@@ -361,8 +361,9 @@ internal static class UpdateService
             // 只有跳到 /releases/tag/{tag} 才说明存在正式发布。
             // 仓库还没有任何 Release 时，GitHub 会把 /releases/latest 重定向到 /releases 列表页，
             // 此时取到的最后一段是 "releases"，把它当标签会拼出 "vreleases" 这样的假地址。
+            // 注意 Uri.Segments 里每一段都带尾部斜杠（"tag/" 而非 "tag"），比较时要去掉。
             var tagIndex = Array.FindIndex(segments, s =>
-                s.Equals("tag", StringComparison.OrdinalIgnoreCase));
+                s.TrimEnd('/').Equals("tag", StringComparison.OrdinalIgnoreCase));
             if (tagIndex < 0 || tagIndex + 1 >= segments.Length)
             {
                 UpdateLogger.Info("仓库当前没有正式发布（releases/latest 未跳转到具体标签）", nameof(GetLatestTagAsync));
