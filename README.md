@@ -6,6 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![.NET](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/)
 [![Platform](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows)](https://learn.microsoft.com/windows)
+[![M8ven Score](https://m8ven.ai/badge/mcp/xiapeng01-commap-6hys2s?v=9f4675cbc33d46695fe54f2197841cde)](https://m8ven.ai/mcp/xiapeng01-commap-6hys2s?s=readme)
 
 ComMap 是一款 Windows 桌面端的串口 / TCP / UDP **双向通信转发**与**实时监视**工具。
 把两个通信端点（对象 1 / 对象 2）接在一起，数据双向流动的同时，所有收发帧都会以
